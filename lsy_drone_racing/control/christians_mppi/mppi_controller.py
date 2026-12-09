@@ -2,6 +2,7 @@
 
 * ``mppi_engine.py``: The MPPI algorithm itself (sampling, rollouts, weighting, warm start).
 * ``racing_problem.py``: Drone model and racing cost.
+* ``perception.py``: Speed limit and pole clearance from what the drone knows about the track.
 * This file: Builds the engine once, converts every observation into the rollout start state and
   the problem parameters, and estimates an acceleration bias to compensate for model mismatch.
 
@@ -23,6 +24,7 @@ from crazyflow.sim.visualize import draw_line
 from lsy_drone_racing.control import Controller
 from lsy_drone_racing.control.christians_mppi import racing_problem as rp
 from lsy_drone_racing.control.christians_mppi.mppi_engine import MPPI, MPPIConfig
+from lsy_drone_racing.control.christians_mppi.perception import PerceptionConfig, TrackKnowledge
 
 if TYPE_CHECKING:
     from crazyflow import Sim
@@ -30,13 +32,14 @@ if TYPE_CHECKING:
 
 # MPPI hyperparameters. The input bounds are added from the drone model in __init__.
 MPPI_SETTINGS = dict(
-    n_samples=1024,
-    horizon=30,  # 0.6 s lookahead at 50 Hz
+    n_samples=2048,
+    horizon=60,  # 1.2 s lookahead at 50 Hz (H30 was 1.4 s slower per lap, but more reliable)
     temperature=2.0,
     noise_std=(0.2, 0.2, 0.0, 0.08),  # roll, pitch, yaw, thrust
     noise_corr=0.8,
 )
 RACING_SETTINGS = dict()  # Overrides of the RacingConfig defaults (cost weights, ...)
+PERCEPTION_SETTINGS = dict(v_max=4.0)  # Overrides of the PerceptionConfig defaults, see README
 
 # Disturbance observer
 BIAS_GAIN = 0.1  # Low-pass gain of the acceleration bias estimate
@@ -64,6 +67,7 @@ class MPPIController(Controller):
             running_cost=partial(rp.running_cost, cfg=self.racing_cfg),
         )
         self._predict = jax.jit(partial(rp.so_rpy_step, dt=self.racing_cfg.dt))
+        self.knowledge = TrackKnowledge(config, PerceptionConfig(**PERCEPTION_SETTINGS))
 
         limits = config.env.track.safety_limits
         self.pos_low = np.asarray(limits.pos_limit_low, dtype=np.float32)
@@ -101,6 +105,7 @@ class MPPIController(Controller):
             model=self.model,
             track=rp.build_track(obs, self.pos_low, self.pos_high, self.racing_cfg),
             acc_bias=jnp.asarray(self._acc_bias),
+            limits=self.knowledge.limits(obs),
         )
         self.mppi_state, u, self.info = self.engine.step(self.mppi_state, x0, params)
 

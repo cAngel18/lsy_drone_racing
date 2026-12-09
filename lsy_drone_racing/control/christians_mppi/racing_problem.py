@@ -57,14 +57,13 @@ class RacingConfig(NamedTuple):
     # Collisions
     drone_radius: float = 0.07  # Used for collision checks [m]
     crash_cost: float = 1000.0  # Paid once per rollout at the first collision
-    # Soft safety margins
-    obstacle_safe_dist: float = 0.25  # Clearance to the poles [m]
+    # Soft safety margins. Pole clearance and speed limit depend on what the drone knows about the
+    # track and are part of the params (``SafetyLimits``, computed in perception.py).
     w_obstacle: float = 100.0
     gate_safe_dist: float = 0.15  # Clearance to the gate frames [m]
     w_gate: float = 100.0
     z_min: float = 0.15  # Minimum altitude [m]
     w_ground: float = 100.0
-    v_max: float = 2.0  # Speed limit [m/s]
     w_speed: float = 10.0
     # Input regularization
     w_tilt: float = 0.5
@@ -82,12 +81,29 @@ class RolloutState(NamedTuple):
     new_crash: jax.Array
 
 
+class SafetyLimits(NamedTuple):
+    """Situation-dependent speed limit and pole clearance, recomputed in every control step.
+
+    perception.py derives them from how well the drone knows each gate and obstacle. They are
+    traced arguments of the jitted MPPI step, so new values never trigger a recompile.
+    """
+
+    v_max: jax.Array  # Speed limit where the track is known [m/s]
+    a_brake: jax.Array  # Deceleration of the braking envelope towards unknown objects [m/s^2]
+    reveal_radius: jax.Array  # xy distance to an unknown object at which its cap must hold [m]
+    gate_v_cap: jax.Array  # (n_gates,) Speed cap at the reveal radius of each gate [m/s]
+    obstacle_v_cap: jax.Array  # (n_obstacles,) Same for the poles
+    obstacle_clearance: jax.Array  # (n_obstacles,) Soft clearance to each pole at zero speed [m]
+    clearance_per_speed: jax.Array  # Extra pole clearance per m/s of rollout speed [s]
+
+
 class RacingParams(NamedTuple):
     """Everything the rollout needs that may change from one control step to the next."""
 
     model: dict[str, jax.Array]  # so_rpy model parameters, see load_model_params
     track: dict[str, jax.Array]  # Track layout, see build_track
     acc_bias: jax.Array  # Estimated unmodelled acceleration [m/s^2]
+    limits: SafetyLimits  # Speed limit and clearances, see perception.py
 
 
 # region Model
@@ -281,13 +297,39 @@ def collision(pos: jax.Array, track: dict, cfg: RacingConfig) -> jax.Array:
     return jnp.any(frame | stand) | jnp.any(pole) | out_of_bounds
 
 
-def safety_cost(pos: jax.Array, vel: jax.Array, track: dict, cfg: RacingConfig) -> jax.Array:
-    """Quadratic penalties for coming too close to poles, gate frames, 
+def speed_limit(pos: jax.Array, track: dict, limits: SafetyLimits) -> jax.Array:
+    """Allowed speed at pos: v_max, lowered in front of objects whose pose is not known yet.
+
+    Each object i has a cap v_i that must hold when the drone reaches the reveal radius r around
+    it (known objects have v_i >= v_max, i.e. no effect). Farther away, the limit is the speed from
+    which the drone can still brake to v_i before reaching r:
+
+        v_lim_i(d) = sqrt(v_i^2 + 2 a_brake max(d - r, 0)),   d = xy distance to object i
+
+    The envelope matters because the 0.6 s horizon is too short to see the need to brake from
+    high speed on its own: from 4 m/s to 1.8 m/s at 6 m/s^2 takes 0.37 s and 1.1 m.
+    """
+    d_gate = jnp.linalg.norm(pos[:2] - track["gates_pos"][:, :2], axis=-1)
+    d_pole = jnp.linalg.norm(pos[:2] - track["obstacles_pos"][:, :2], axis=-1)
+    d = jnp.concatenate([d_gate, d_pole])
+    v_cap = jnp.concatenate([limits.gate_v_cap, limits.obstacle_v_cap])
+    excess = jnp.maximum(d - limits.reveal_radius, 0.0)
+    envelope = jnp.sqrt(v_cap**2 + 2.0 * limits.a_brake * excess)
+    return jnp.minimum(limits.v_max, envelope.min())
+
+
+def safety_cost(
+    pos: jax.Array, vel: jax.Array, track: dict, limits: SafetyLimits, cfg: RacingConfig
+) -> jax.Array:
+    """Quadratic penalties for coming too close to poles, gate frames,
     the ground, or too fast. (soft penalties)"""
     obstacles = track["obstacles_pos"]
+    speed = jnp.linalg.norm(vel)
+    # The tracking error grows with speed, so fast rollouts have to keep more distance to the poles
+    clearance = limits.obstacle_clearance + limits.clearance_per_speed * speed
     d_pole = jnp.linalg.norm(pos[:2] - obstacles[:, :2], axis=-1)
-    below_top = pos[2] < obstacles[:, 2] + cfg.obstacle_safe_dist
-    pole = jnp.sum(jnp.maximum(cfg.obstacle_safe_dist - d_pole, 0.0) ** 2 * below_top)
+    below_top = pos[2] < obstacles[:, 2] + clearance
+    pole = jnp.sum(jnp.maximum(clearance - d_pole, 0.0) ** 2 * below_top)
 
     # Distance to the square frame of each gate: in the gate plane, then combined with the offset
     local = gates_local(pos, track)
@@ -297,8 +339,10 @@ def safety_cost(pos: jax.Array, vel: jax.Array, track: dict, cfg: RacingConfig) 
     frame = jnp.sum(jnp.maximum(cfg.gate_safe_dist - d_frame, 0.0) ** 2)
 
     ground = jnp.maximum(cfg.z_min - pos[2], 0.0) ** 2
-    speed = jnp.maximum(jnp.linalg.norm(vel) - cfg.v_max, 0.0) ** 2
-    return cfg.w_obstacle * pole + cfg.w_gate * frame + cfg.w_ground * ground + cfg.w_speed * speed
+    too_fast = jnp.maximum(speed - speed_limit(pos, track, limits), 0.0) ** 2
+    return (
+        cfg.w_obstacle * pole + cfg.w_gate * frame + cfg.w_ground * ground + cfg.w_speed * too_fast
+    )
 
 
 # region MPPI interface
@@ -341,7 +385,7 @@ def running_cost(
     pos, vel = x.drone[0:3], x.drone[6:9]
     cost = cfg.w_progress * distance_to_go(pos, x.gate, params.track, cfg)
     cost += cfg.crash_cost * x.new_crash
-    cost += safety_cost(pos, vel, params.track, cfg)
+    cost += safety_cost(pos, vel, params.track, params.limits, cfg)
     cost += cfg.w_tilt * (u[0] ** 2 + u[1] ** 2) # TODO: compare to the other cost, keep both?
     cost += jnp.sum(jnp.asarray(cfg.w_smooth) * x.du**2) # TODO: compare to the other cost, keep both?
     return cost
