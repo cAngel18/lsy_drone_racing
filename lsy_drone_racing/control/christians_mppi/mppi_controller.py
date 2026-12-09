@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 # MPPI hyperparameters. The input bounds are added from the drone model in __init__.
 MPPI_SETTINGS = dict(
     n_samples=1024,
-    horizon=80,  # 0.6 s lookahead at 50 Hz
+    horizon=30,  # 0.6 s lookahead at 50 Hz
     temperature=2.0,
     noise_std=(0.2, 0.2, 0.0, 0.08),  # roll, pitch, yaw, thrust
     noise_corr=0.8,
