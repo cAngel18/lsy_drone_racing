@@ -64,7 +64,7 @@ class RacingConfig(NamedTuple):
     w_gate: float = 100.0
     z_min: float = 0.15  # Minimum altitude [m]
     w_ground: float = 100.0
-    v_max: float = 2.0  # Speed limit [m/s]
+    v_max: float = 2  # Speed limit [m/s]
     w_speed: float = 10.0
     # Input regularization
     w_tilt: float = 0.5
