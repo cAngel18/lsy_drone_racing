@@ -31,12 +31,23 @@ if TYPE_CHECKING:
 # MPPI hyperparameters. The input bounds are added from the drone model in __init__.
 MPPI_SETTINGS = dict(
     n_samples=1024,
-    horizon=30,  # 0.6 s lookahead at 50 Hz
-    temperature=2.0,
+    horizon=40,  # 0.8 s lookahead at 50 Hz, anticipates the turn after a gate
+    temperature=2.5,  # Scaled with the horizon. Higher = smoother and safer, but slower
     noise_std=(0.2, 0.2, 0.0, 0.08),  # roll, pitch, yaw, thrust
-    noise_corr=0.8,
+    noise_corr=0.97,  # Smooth plans: main protection against actuation delay
 )
-RACING_SETTINGS = dict()  # Overrides of the RacingConfig defaults (cost weights, ...)
+# Overrides of the RacingConfig defaults (cost weights, ...), tuned for lap time on level 3
+RACING_SETTINGS = dict(
+    v_max=4.0,  # Main speed/safety dial: 3.0 or 2.5 trade lap time for success rate
+    max_tilt=0.9,
+    w_progress=0.9,
+    w_tilt=0.1,
+    entry_dist=0.6,
+    funnel_radius_entry=0.15,  # Narrow funnel: re-approach a gate instead of squeezing through
+    funnel_radius_gate=0.08,
+    drone_radius=0.09,  # The sim collides a 14 cm box, 0.07 clipped gate frames
+    w_gate=1500.0,
+)
 
 # Disturbance observer
 BIAS_GAIN = 0.1  # Low-pass gain of the acceleration bias estimate
