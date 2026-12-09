@@ -32,9 +32,9 @@ if TYPE_CHECKING:
 
 # MPPI hyperparameters. The input bounds are added from the drone model in __init__.
 MPPI_SETTINGS = dict(
-    n_samples=1500,
-    horizon=30,  # 1.2 s lookahead at 50 Hz (H30 was 1.4 s slower per lap, but more reliable)
-    temperature=2.0,
+    n_samples=1024,  # 2048/4096 were not better (README), 1024 keeps a step at ~17 ms
+    horizon=45,  # 0.9 s lookahead at 50 Hz: H30 is ~1.4 s slower per lap, H60 less reliable
+    temperature=3.0,  # Scaled with the horizon (costs sum over it): 2.0 per 30 steps
     noise_std=(0.2, 0.2, 0.0, 0.08),  # roll, pitch, yaw, thrust
     noise_corr=0.8,
 )

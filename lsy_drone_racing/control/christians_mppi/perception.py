@@ -51,6 +51,7 @@ class PerceptionConfig(NamedTuple):
     a_brake: float = 6.0  # Deceleration of the braking envelope towards uncertain objects [m/s^2]
     reveal_margin: float = 0.0  # Cap radius = sensor_range + reveal_margin [m]
     cap_obstacles: bool = True  # Also cap the speed around uncertain poles (not only gates)
+    cap_gates_ahead: int = 0  # Cap only the next n target gates of the race (0: every gate)
     clearance: float = 0.25  # Soft clearance to poles whose pose is exact [m]
     clearance_gain: float = 0.0  # Extra clearance per metre of pole position uncertainty
     clearance_per_speed: float = 0.0  # Extra clearance per m/s of speed (tracking error) [s]
@@ -106,6 +107,10 @@ class TrackKnowledge:
         obstacle_cap = reveal_speed(obstacles, self.sensor_range, cfg)
         if not cfg.cap_obstacles:
             obstacle_cap = np.full_like(obstacle_cap, NO_CAP)
+        if cfg.cap_gates_ahead > 0:  # Only the gates the drone has to fly through soon
+            passed = int(obs["n_gates_passed"])
+            ahead = np.asarray(obs["gate_sequence"])[passed : passed + cfg.cap_gates_ahead]
+            gate_cap = np.where(np.isin(np.arange(len(gate_cap)), ahead), gate_cap, NO_CAP)
         limits = SafetyLimits(
             v_max=cfg.v_max,
             a_brake=cfg.a_brake,
