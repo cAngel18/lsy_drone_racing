@@ -2,8 +2,9 @@
 
 This module provides the three ingredients of the engine:
 
-* ``dynamics(x, u, params)``: The identified ``so_rpy`` drone model of Crazyflow, plus the
-  bookkeeping a race needs along a rollout (next gate to pass, crashed or not, input change).
+* ``dynamics(x, u, params)``: One of the identified drone models of Crazyflow (``so_rpy``,
+  ``so_rpy_rotor`` or ``so_rpy_rotor_drag``), plus the bookkeeping a race needs along a rollout
+  (next gate to pass, crashed or not, input change).
 * ``running_cost(x_next, u, params)``: Progress through the gate sequence, collision penalties,
   soft safety margins and input regularization.
 * ``params``: A ``RacingParams`` pytree with the model parameters, the current (sensed) track
@@ -13,7 +14,7 @@ Both functions also take a ``RacingConfig`` with the cost weights. It is fixed f
 the controller, so bind it with ``functools.partial`` before handing the functions to the engine.
 
 Rollout state ``x`` (a ``RolloutState`` pytree):
-    drone: [pos(3), rpy(3), vel(3), rpy_rates(3)], the state of the so_rpy model.
+    drone: [pos(3), rpy(3), vel(3), rpy_rates(3), thrust(1)], the state of the drone model.
     u_last: The input of the previous step, needed for the smoothness cost.
     du: Input change of the step that led to this state.
     gate: Index into the gate sequence of the next gate to pass (= number of gates passed).
@@ -85,7 +86,7 @@ class RolloutState(NamedTuple):
 class RacingParams(NamedTuple):
     """Everything the rollout needs that may change from one control step to the next."""
 
-    model: dict[str, jax.Array]  # so_rpy model parameters, see load_model_params
+    model: dict[str, jax.Array]  # Drone model parameters, see load_model_params
     track: dict[str, jax.Array]  # Track layout, see build_track
     acc_bias: jax.Array  # Estimated unmodelled acceleration [m/s^2]
 
@@ -93,12 +94,19 @@ class RacingParams(NamedTuple):
 # region Model
 
 
-def load_model_params(drone: str) -> dict[str, jax.Array]:
-    """Identified so_rpy parameters of the given drone model, e.g. "cf21B_500"."""
-    p = load_params(Dynamics.so_rpy, drone)
+def load_model_params(drone: str, dynamics: str = "so_rpy_rotor_drag") -> dict[str, jax.Array]:
+    """Identified parameters of the given drone, e.g. "cf21B_500", for one of Crazyflow's models.
+
+    ``dynamics`` is "so_rpy", "so_rpy_rotor" (adds a thrust lag) or "so_rpy_rotor_drag" (adds a
+    thrust lag and drag). Effects that a model does not have are switched off here (infinitely
+    fast thrust, zero drag), so ``model_step`` covers all three.
+    """
+    p = load_params(Dynamics(dynamics), drone)
     keys = ("mass", "gravity_vec", "acc_coef", "cmd_f_coef")
     keys += ("rpy_coef", "rpy_rates_coef", "cmd_rpy_coef")
     model = {k: jnp.asarray(p[k], dtype=jnp.float32) for k in keys}
+    model["thrust_dyn_coef"] = jnp.float32(p.get("thrust_dyn_coef", np.inf))  # [1/s]
+    model["drag_matrix"] = jnp.asarray(p.get("drag_matrix", np.zeros((3, 3))), dtype=jnp.float32)
     model["thrust_min"] = jnp.float32(4 * p["thrust_min"])  # Collective thrust limits [N]
     model["thrust_max"] = jnp.float32(4 * p["thrust_max"])
     return model
@@ -117,37 +125,52 @@ def input_bounds(model: dict[str, jax.Array], cfg: RacingConfig) -> tuple[tuple,
     return u_min, u_max
 
 
-def obs_to_drone_state(obs: dict[str, NDArray[np.floating]]) -> jax.Array:
-    """Convert the observation into the model state [pos, rpy, vel, rpy_rates]."""
+def obs_to_drone_state(obs: dict[str, NDArray[np.floating]], thrust: float) -> jax.Array:
+    """Convert the observation into the model state [pos, rpy, vel, rpy_rates, thrust].
+
+    The thrust that the rotors currently produce is not observed, so the caller passes its estimate.
+    """
     rpy = R.from_quat(obs["quat"]).as_euler("xyz")
     rpy_rates = ang_vel2rpy_rates(obs["quat"], obs["ang_vel"])
-    x = np.concatenate([obs["pos"], rpy, obs["vel"], rpy_rates])
+    x = np.concatenate([obs["pos"], rpy, obs["vel"], rpy_rates, [thrust]])
     return jnp.asarray(x, dtype=jnp.float32)
 
 
-def body_z_axis(rpy: jax.Array) -> jax.Array:
-    """Direction of thrust in the world frame, 
-    matches R.from_euler("xyz", rpy).as_matrix()[:, 2],
-    used to be traced by jax.jit"""
+def rotation_matrix(rpy: jax.Array) -> jax.Array:
+    """Rotation from the body to the world frame, matches R.from_euler("xyz", rpy).as_matrix().
+
+    Written out by hand so that jax.jit can trace it. The third column is the thrust direction.
+    """
     cr, sr = jnp.cos(rpy[0]), jnp.sin(rpy[0])
     cp, sp = jnp.cos(rpy[1]), jnp.sin(rpy[1])
     cy, sy = jnp.cos(rpy[2]), jnp.sin(rpy[2])
-    return jnp.stack([cy * sp * cr + sy * sr, sy * sp * cr - cy * sr, cp * cr])
+    return jnp.array(
+        [
+            [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+            [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+            [-sp, cp * sr, cp * cr],
+        ]
+    )
 
 # TODO: try to understand model
-def so_rpy_step(
+def model_step(
     x: jax.Array, u: jax.Array, model: dict, acc_bias: jax.Array, dt: float
 ) -> jax.Array:
-    """One semi-implicit Euler step of the so_rpy model (``crazyflow.dynamics.so_rpy``).
+    """One semi-implicit Euler step of the drone model (``crazyflow.dynamics.so_rpy_rotor_drag``).
+
+    Roll, pitch and yaw follow their commands as a fitted second-order system. The thrust follows
+    its command as a first-order lag (rotor spin-up), and a drag force that is linear in the body
+    velocity slows the drone down. With the parameters of ``so_rpy`` or ``so_rpy_rotor`` the
+    missing effects vanish, see load_model_params.
 
     Args:
-        x: State [pos(3), rpy(3), vel(3), rpy_rates(3)].
+        x: State [pos(3), rpy(3), vel(3), rpy_rates(3), thrust(1)].
         u: Command [roll, pitch, yaw, thrust], the env's attitude action format.
         model: Model parameters from load_model_params.
         acc_bias: Estimated unmodelled acceleration [m/s^2].
         dt: Step length [s].
     """
-    pos, rpy, vel, rpy_rates = x[0:3], x[3:6], x[6:9], x[9:12]
+    pos, rpy, vel, rpy_rates, thrust = x[0:3], x[3:6], x[6:9], x[9:12], x[12]
     rpy_acc = (
         model["rpy_coef"] * rpy
         + model["rpy_rates_coef"] * rpy_rates
@@ -155,11 +178,19 @@ def so_rpy_step(
     )
     rpy_rates = rpy_rates + dt * rpy_acc
     rpy = rpy + dt * rpy_rates
-    thrust = model["acc_coef"] + model["cmd_f_coef"] * u[3]
-    acc = thrust / model["mass"] * body_z_axis(rpy) + model["gravity_vec"] + acc_bias
+    # The command is constant during the step, so the lag has an exact solution. The force uses
+    # the average thrust of the step. Without a lag (so_rpy) both equal the command.
+    k = model["thrust_dyn_coef"]
+    decay = jnp.exp(-k * dt)
+    thrust_next = u[3] + (thrust - u[3]) * decay
+    thrust_mean = u[3] + (thrust - u[3]) * (1.0 - decay) / (k * dt)
+    rot = rotation_matrix(rpy)
+    force = (model["acc_coef"] + model["cmd_f_coef"] * thrust_mean) * rot[:, 2]
+    force = force + rot @ (model["drag_matrix"] @ (rot.T @ vel))  # Drag acts in the body frame
+    acc = force / model["mass"] + model["gravity_vec"] + acc_bias
     vel = vel + dt * acc
     pos = pos + dt * vel
-    return jnp.concatenate([pos, rpy, vel, rpy_rates])
+    return jnp.concatenate([pos, rpy, vel, rpy_rates, thrust_next[None]])
 
 
 # region Track
@@ -320,7 +351,7 @@ def dynamics(
     x: RolloutState, u: jax.Array, params: RacingParams, cfg: RacingConfig
 ) -> RolloutState:
     """Advance the drone by one step and record the race events of that step."""
-    drone = so_rpy_step(x.drone, u, params.model, params.acc_bias, cfg.dt)
+    drone = model_step(x.drone, u, params.model, params.acc_bias, cfg.dt)
     pos_prev, pos = x.drone[:3], drone[:3]
     passed = gate_passed(pos_prev, pos, x.gate, params.track) & ~x.crashed
     hit = collision(pos, params.track, cfg)
