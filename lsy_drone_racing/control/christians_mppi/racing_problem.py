@@ -20,6 +20,7 @@ Rollout state ``x`` (a ``RolloutState`` pytree):
     gate: Index into the gate sequence of the next gate to pass (= number of gates passed).
     crashed: Whether the rollout has hit something so far.
     new_crash: Whether the rollout hit something in the step that led to this state.
+    t: Number of rollout steps taken so far.
 """
 
 from __future__ import annotations
@@ -43,18 +44,49 @@ GATE_OUTER = 0.36  # Half width of the outer frame [m]
 GATE_HALF_THICKNESS = 0.01  # [m]
 STAND_HALF_WIDTH = 0.05  # The stand below each gate [m]
 OBSTACLE_RADIUS = 0.015  # Obstacles are thin vertical poles [m]
+FUNNEL_OFFSET_WEIGHT = 5.0  # Funnel search: 1 cm aim offset counts like 0.05 rad tilt [rad/m]
+FUNNEL_CLEARANCE_MARGIN = 0.03  # See relaxed_pole_clearance [m]
 
 
 class RacingConfig(NamedTuple):
     """Model settings and cost weights of the racing problem."""
 
-    dt: float = 0.02  # Rollout step length [s], set to 1 / env freq
+    dt: float = 0.02  # Rollout step length [s], set to plan_step / env freq
+    # Control periods per rollout step (MPPIConfig.plan_step). The running cost is a sum over the
+    # steps, so it is scaled to keep the same weight per second (input changes: per change rate).
+    plan_step: int = 1
     max_tilt: float = 0.6  # Roll and pitch command limit [rad]
     # Progress cost: remaining race distance, measured through an entry point in front of each gate
     entry_dist: float = 0.4  # Distance of the entry point in front of the gate [m]
     funnel_radius_entry: float = 0.25  # Radius of the approach funnel at the entry point [m]
     funnel_radius_gate: float = 0.1  # Radius of the approach funnel at the gate [m]
+    # Tilted funnel: if a pole stands within funnel_clearance of the straight approach line, the
+    # funnel axis is turned about the vertical through the gate center (up to funnel_max_tilt).
+    funnel_max_tilt: float = 0.8  # [rad], 0 disables tilting
+    funnel_tilt_step: float = 0.1  # [rad]
+    # Max. shift of the aim point in the opening [m], 0 disables. Keep it <= GATE_INNER -
+    # gate_safe_dist, otherwise the aim point itself violates the soft gate-frame margin.
+    funnel_max_offset: float = 0.04
+    funnel_offset_step: float = 0.04  # [m]
+    funnel_clearance: float = 0.25  # Required xy distance of every pole to the approach line [m]
+    # If even the best approach line passes a pole closer than funnel_clearance, lower that pole's
+    # soft clearance to what the line achieves (minus a margin). Otherwise the pole and gate-frame
+    # margins cannot both be met, the soft costs fight, and the drone hovers in front of the gate.
+    funnel_relax_clearance: bool = True
+    # Soft funnel wall: outside the funnel (but between entry plane and gate), the distance is at
+    # most the straight distance to the gate + funnel_side_cost * distance outside the funnel. 0:
+    # hard wall (via the entry point), which rewards diving into the narrow end from the side.
+    funnel_side_cost: float = 0.0
     w_progress: float = 1.0
+    # Terminal value: continue the progress cost for terminal_steps more steps at the final
+    # velocity (see terminal_cost). Credits speed towards the target at the end of the horizon,
+    # which the running cost alone ignores. 0 disables the terminal cost.
+    terminal_steps: int = 0
+    # Progress weight along the horizon: w_progress * (1 + progress_ramp * (2 t / horizon - 1)),
+    # same mean. > 0 weights where the rollout ends up more than how early it gets there (the
+    # telescoping gate-progress objective of Zhao et al. 2025 is the extreme, terminal-only case).
+    progress_ramp: float = 0.0
+    horizon: int = 45  # Rollout steps, set by the controller from MPPI_SETTINGS
     # Collisions
     drone_radius: float = 0.07  # Used for collision checks [m]
     crash_cost: float = 1000.0  # Paid once per rollout at the first collision
@@ -80,6 +112,7 @@ class RolloutState(NamedTuple):
     gate: jax.Array
     crashed: jax.Array
     new_crash: jax.Array
+    t: jax.Array
 
 
 class SafetyLimits(NamedTuple):
@@ -93,8 +126,10 @@ class SafetyLimits(NamedTuple):
     a_brake: jax.Array  # Deceleration of the braking envelope towards unknown objects [m/s^2]
     reveal_radius: jax.Array  # xy distance to an unknown object at which its cap must hold [m]
     gate_v_cap: jax.Array  # (n_gates,) Speed cap at the reveal radius of each gate [m/s]
+    gate_v_cap_across: jax.Array  # (n_gates,) Same, but in front of the opening (see speed_limit)
     obstacle_v_cap: jax.Array  # (n_obstacles,) Same for the poles
     obstacle_clearance: jax.Array  # (n_obstacles,) Soft clearance to each pole at zero speed [m]
+    stand_clearance: jax.Array  # (n_gates,) Same for the stand below each gate (a pole as well)
     clearance_per_speed: jax.Array  # Extra pole clearance per m/s of rollout speed [s]
 
 
@@ -121,6 +156,12 @@ def load_model_params(drone: str, dynamics: str = "so_rpy_rotor_drag") -> dict[s
     keys = ("mass", "gravity_vec", "acc_coef", "cmd_f_coef")
     keys += ("rpy_coef", "rpy_rates_coef", "cmd_rpy_coef")
     model = {k: jnp.asarray(p[k], dtype=jnp.float32) for k in keys}
+    # The fitted yaw settles at 0.88x its command (-cmd_rpy_coef / rpy_coef), the sim's yaw exactly
+    # at the command. Irrelevant near yaw 0, but a held yaw of 1.5 rad would be off by 0.2 rad and
+    # turn every predicted roll/pitch acceleration with it. Roll and pitch keep their fitted gain
+    # (0.89), which predicts the flown positions better than 1.
+    rpy_dc_gain = jnp.array([1.0, 1.0, 1.0 / (-model["cmd_rpy_coef"][2] / model["rpy_coef"][2])])
+    model["cmd_rpy_coef"] = model["cmd_rpy_coef"] * rpy_dc_gain
     model["thrust_dyn_coef"] = jnp.float32(p.get("thrust_dyn_coef", np.inf))  # [1/s]
     model["drag_matrix"] = jnp.asarray(p.get("drag_matrix", np.zeros((3, 3))), dtype=jnp.float32)
     model["thrust_min"] = jnp.float32(4 * p["thrust_min"])  # Collective thrust limits [N]
@@ -135,9 +176,12 @@ def hover_thrust(model: dict[str, jax.Array]) -> float:
 
 # TODO: hier das mit dem thrust nochmal verstehen, wieso nicht umrechnung wie in hover_thrust
 def input_bounds(model: dict[str, jax.Array], cfg: RacingConfig) -> tuple[tuple, tuple]:
-    """Lower and upper bounds of the attitude command [roll, pitch, yaw, thrust]."""
-    u_min = (-cfg.max_tilt, -cfg.max_tilt, -np.pi, float(model["thrust_min"]))
-    u_max = (cfg.max_tilt, cfg.max_tilt, np.pi, float(model["thrust_max"]))
+    """Lower and upper bounds of the attitude command [roll, pitch, yaw, thrust].
+
+    The env clips the yaw command to +-pi/2 (``build_action_space``), so the rollouts must too.
+    """
+    u_min = (-cfg.max_tilt, -cfg.max_tilt, -np.pi / 2, float(model["thrust_min"]))
+    u_max = (cfg.max_tilt, cfg.max_tilt, np.pi / 2, float(model["thrust_max"]))
     return u_min, u_max
 
 
@@ -229,9 +273,19 @@ def build_track(
     seq = np.asarray(obs["gate_sequence"], dtype=np.int32)
     direction = np.asarray(obs["gate_sequence_direction"], dtype=np.float32)
 
+    obstacles_pos = np.asarray(obs["obstacles_pos"], dtype=np.float32)
+
     pass_pos, pass_rot = gates_pos[seq], gates_rot[seq]
     pass_normal = pass_rot[:, :, 0] * direction[:, None]  # Points in the passing direction
-    pass_entry = pass_pos - cfg.entry_dist * pass_normal
+    # Where the drone comes from before each pass: the previous gate, or its position for the first
+    came_from = np.concatenate([np.asarray(obs["pos"], np.float32)[None], pass_pos[:-1]])
+    pass_side = pass_rot[:, :, 1]  # Horizontal axis of the gate opening
+    pass_axis, pass_aim = approach_lines(
+        pass_pos, pass_normal, pass_side, came_from, obstacles_pos, cfg
+    )
+    pass_entry = pass_aim - cfg.entry_dist * pass_axis
+    pole_line_dist = pole_line_distance(pass_entry, pass_aim, obstacles_pos)
+    pole_clearance_cap = relaxed_pole_clearance(pole_line_dist, cfg)
 
     # remaining[k]: path length from the center of pass k to the finish. The path leads from each
     # gate center through the entry point of the next gate to its center.
@@ -245,12 +299,101 @@ def build_track(
         "pass_rot": pass_rot,
         "pass_dir": direction,
         "pass_entry": pass_entry,
+        "pass_axis": pass_axis,
+        "pass_aim": pass_aim,
+        "pole_line_dist": pole_line_dist,
+        "pole_clearance_cap": pole_clearance_cap,
         "remaining": remaining,
-        "obstacles_pos": np.asarray(obs["obstacles_pos"], dtype=np.float32),
+        "obstacles_pos": obstacles_pos,
         "pos_low": np.asarray(pos_low),
         "pos_high": np.asarray(pos_high),
     }
     return {k: jnp.asarray(v, dtype=jnp.float32) for k, v in track.items()}
+
+
+def _segment_distance_xy(points: NDArray, a: NDArray, b: NDArray) -> NDArray:
+    """Horizontal distance of every point (n, 3) to the segment a -> b."""
+    p, a, b = points[:, :2], a[:2], b[:2]
+    ab = b - a
+    t = np.clip((p - a) @ ab / max(float(ab @ ab), 1e-9), 0.0, 1.0)
+    return np.linalg.norm(p - (a + t[:, None] * ab), axis=-1)
+
+
+def approach_lines(
+    pass_pos: NDArray,
+    pass_normal: NDArray,
+    pass_side: NDArray,
+    came_from: NDArray,
+    obstacles_pos: NDArray,
+    cfg: RacingConfig,
+) -> tuple[NDArray, NDArray]:
+    """Approach line of every pass: its direction (axis) and the point it aims at in the opening.
+
+    By default the funnel runs along the gate normal through the gate center. A pole within
+    funnel_clearance of the line from the entry point to the aim point blocks it: the progress cost
+    would pull the drone through the pole, or into a hover in front of it (local minimum). Then all
+    combinations of a tilt about the vertical (up to funnel_max_tilt) and an aim offset along the
+    gate's horizontal axis (up to funnel_max_offset) are scored, and the smallest change that clears
+    every pole is used (change = |tilt| + FUNNEL_OFFSET_WEIGHT |offset|; ties: the entry point
+    closer to where the drone comes from). If nothing clears, the line with the largest clearance is
+    used.
+    """
+    axes, aims = pass_normal.copy(), pass_pos.copy()
+    if (cfg.funnel_max_tilt <= 0.0 and cfg.funnel_max_offset <= 0.0) or len(obstacles_pos) == 0:
+        return axes, aims
+    n_t = int(round(max(cfg.funnel_max_tilt, 0.0) / cfg.funnel_tilt_step))
+    n_o = int(round(max(cfg.funnel_max_offset, 0.0) / cfg.funnel_offset_step))
+    tilts = np.arange(-n_t, n_t + 1) * cfg.funnel_tilt_step
+    offsets = np.arange(-n_o, n_o + 1) * cfg.funnel_offset_step
+    for k in range(len(pass_pos)):
+        center, normal, side = pass_pos[k], pass_normal[k], pass_side[k]
+        entry = center - cfg.entry_dist * normal
+        if _segment_distance_xy(obstacles_pos, entry, center).min() >= cfg.funnel_clearance:
+            continue  # Nothing in the way: keep the straight funnel
+        best, best_key = None, None
+        for t in tilts:
+            c, s = np.cos(t), np.sin(t)
+            axis = np.array([c * normal[0] - s * normal[1], s * normal[0] + c * normal[1],
+                             normal[2]], dtype=np.float32)
+            for o in offsets:
+                aim = center + o * side
+                entry = aim - cfg.entry_dist * axis
+                clear = _segment_distance_xy(obstacles_pos, entry, aim).min()
+                change = abs(t) + FUNNEL_OFFSET_WEIGHT * abs(o)
+                detour = np.linalg.norm((entry - came_from[k])[:2])
+                # Clearing lines first (smallest change, then shortest detour), else max clearance
+                key = (0, change, detour) if clear >= cfg.funnel_clearance else (1, -clear, change)
+                if best_key is None or key < best_key:
+                    best, best_key = (axis, aim), key
+        axes[k], aims[k] = best
+    return axes, aims
+
+
+def pole_line_distance(pass_entry: NDArray, pass_aim: NDArray, obstacles_pos: NDArray) -> NDArray:
+    """Xy distance [m] of each pole to the nearest approach line (entry point to aim point).
+
+    A pole closer than funnel_clearance blocks the approach of a gate: the drone cannot keep a wide
+    berth from it, see relaxed_pole_clearance and perception.PerceptionConfig.cap_obstacles.
+    """
+    dist = np.full(len(obstacles_pos), 1e3, dtype=np.float32)
+    for entry, aim in zip(pass_entry, pass_aim):
+        dist = np.minimum(dist, _segment_distance_xy(obstacles_pos, entry, aim))
+    return dist
+
+
+def relaxed_pole_clearance(line_dist: NDArray, cfg: RacingConfig) -> NDArray:
+    """Upper bound of each pole's soft clearance (large = no bound), see funnel_relax_clearance.
+
+    A pole closer than funnel_clearance to the (already adapted) approach line of some pass gets the
+    distance that line keeps from it, minus FUNNEL_CLEARANCE_MARGIN, but at least the collision
+    distance plus FUNNEL_CLEARANCE_MARGIN. The hard collision check is not affected.
+    """
+    cap = np.full(len(line_dist), 1e3, dtype=np.float32)
+    if not cfg.funnel_relax_clearance:
+        return cap
+    floor = cfg.drone_radius + OBSTACLE_RADIUS + FUNNEL_CLEARANCE_MARGIN
+    relaxed = np.maximum(line_dist - FUNNEL_CLEARANCE_MARGIN, floor)
+    return np.where(line_dist < cfg.funnel_clearance, relaxed, cap).astype(np.float32)
 
 
 def n_passes(track: dict[str, jax.Array]) -> int:
@@ -284,16 +427,23 @@ def distance_to_go(pos: jax.Array, k: jax.Array, track: dict, cfg: RacingConfig)
     cost is (almost) continuous when a gate is passed and the target switches to the next one.
     """
     kc = jnp.minimum(k, n_passes(track) - 1)
-    center, entry = track["pass_pos"][kc], track["pass_entry"][kc]
-    along, yz = gate_local(pos, k, track)
-    lateral = jnp.linalg.norm(yz)
+    # Funnel frame: along the approach axis towards the aim point (the gate normal through the gate
+    # center, or tilted / shifted in the opening around a pole, see approach_lines)
+    center, entry = track["pass_aim"][kc], track["pass_entry"][kc]
+    axis = track["pass_axis"][kc]
+    along = jnp.dot(pos - center, axis)
+    lateral = jnp.linalg.norm(pos - center - along * axis)
 
     frac = jnp.clip(-along / cfg.entry_dist, 0.0, 1.0)  # 0 at the gate, 1 at the entry point
     radius = cfg.funnel_radius_gate + (cfg.funnel_radius_entry - cfg.funnel_radius_gate) * frac
-    in_funnel = (along > -cfg.entry_dist) & (along <= 0.0) & (lateral < radius)
-    to_gate = jnp.where(
-        in_funnel, jnp.linalg.norm(pos - center), jnp.linalg.norm(pos - entry) + cfg.entry_dist
-    )
+    in_zone = (along > -cfg.entry_dist) & (along <= 0.0)
+    in_funnel = in_zone & (lateral < radius)
+    via_entry = jnp.linalg.norm(pos - entry) + cfg.entry_dist
+    direct = jnp.linalg.norm(pos - center)
+    to_gate = jnp.where(in_funnel, direct, via_entry)
+    if cfg.funnel_side_cost > 0.0:  # Continuous at the side wall, see RacingConfig
+        side = direct + cfg.funnel_side_cost * jnp.maximum(lateral - radius, 0.0)
+        to_gate = jnp.where(in_zone, jnp.minimum(side, via_entry), via_entry)
     return jnp.where(k >= n_passes(track), 0.0, to_gate + track["remaining"][kc])
 
 # TODO: revisit
@@ -339,11 +489,20 @@ def speed_limit(pos: jax.Array, track: dict, limits: SafetyLimits) -> jax.Array:
 
     The envelope matters because the 0.6 s horizon is too short to see the need to brake from
     high speed on its own: from 4 m/s to 1.8 m/s at 6 m/s^2 takes 0.37 s and 1.1 m.
+
+    A gate has two caps: gate_v_cap_across holds where pos is in a 45 deg cone in front of (or
+    behind) the opening: laterally within its half width at the gate plane, wider farther away.
+    A drone flying through the opening only has to correct for the gate's offset across the
+    opening. Anywhere else, e.g. swinging around the frame to reach the entry side, every direction
+    of the offset matters, so gate_v_cap holds.
     """
     d_gate = jnp.linalg.norm(pos[:2] - track["gates_pos"][:, :2], axis=-1)
     d_pole = jnp.linalg.norm(pos[:2] - track["obstacles_pos"][:, :2], axis=-1)
     d = jnp.concatenate([d_gate, d_pole])
-    v_cap = jnp.concatenate([limits.gate_v_cap, limits.obstacle_v_cap])
+    local = gates_local(pos, track)
+    in_front = jnp.abs(local[:, 1]) < GATE_INNER + jnp.abs(local[:, 0])
+    gate_cap = jnp.where(in_front, limits.gate_v_cap_across, limits.gate_v_cap)
+    v_cap = jnp.concatenate([gate_cap, limits.obstacle_v_cap])
     excess = jnp.maximum(d - limits.reveal_radius, 0.0)
     envelope = jnp.sqrt(v_cap**2 + 2.0 * limits.a_brake * excess)
     return jnp.minimum(limits.v_max, envelope.min())
@@ -358,12 +517,22 @@ def safety_cost(
     speed = jnp.linalg.norm(vel)
     # The tracking error grows with speed, so fast rollouts have to keep more distance to the poles
     clearance = limits.obstacle_clearance + limits.clearance_per_speed * speed
+    clearance = jnp.minimum(clearance, track["pole_clearance_cap"])  # Tight gate approaches
     d_pole = jnp.linalg.norm(pos[:2] - obstacles[:, :2], axis=-1)
     below_top = pos[2] < obstacles[:, 2] + clearance
     pole = jnp.sum(jnp.maximum(clearance - d_pole, 0.0) ** 2 * below_top)
 
-    # Distance to the square frame of each gate: in the gate plane, then combined with the offset
+    # The stand below each gate is a pole too (a 10 cm column from the floor to the frame). Its
+    # distance is measured like a pole's (center of a pole of OBSTACLE_RADIUS on its surface).
     local = gates_local(pos, track)
+    out_x = jnp.maximum(jnp.abs(local[:, 0]) - STAND_HALF_WIDTH, 0.0)
+    out_y = jnp.maximum(jnp.abs(local[:, 1]) - STAND_HALF_WIDTH, 0.0)
+    d_stand = jnp.sqrt(out_x**2 + out_y**2) + OBSTACLE_RADIUS
+    stand_clearance = limits.stand_clearance + limits.clearance_per_speed * speed
+    below_frame = local[:, 2] < -GATE_OUTER
+    pole = pole + jnp.sum(jnp.maximum(stand_clearance - d_stand, 0.0) ** 2 * below_frame)
+
+    # Distance to the square frame of each gate: in the gate plane, then combined with the offset
     square_dist = jnp.maximum(jnp.abs(local[:, 1]), jnp.abs(local[:, 2]))
     in_plane = jnp.maximum(jnp.maximum(GATE_INNER - square_dist, square_dist - GATE_OUTER), 0.0)
     d_frame = jnp.sqrt(local[:, 0] ** 2 + in_plane**2)
@@ -388,6 +557,7 @@ def initial_state(drone: jax.Array, u_last: jax.Array, gates_passed: int) -> Rol
         gate=jnp.int32(gates_passed),
         crashed=jnp.array(False),
         new_crash=jnp.array(False),
+        t=jnp.int32(0),
     )
 
 
@@ -406,6 +576,7 @@ def dynamics(
         gate=x.gate + passed,
         crashed=x.crashed | hit,
         new_crash=hit & ~x.crashed,
+        t=x.t + 1,
     )
 
 
@@ -414,9 +585,28 @@ def running_cost(
 ) -> jax.Array:
     """Cost of the step that applied u and led to x."""
     pos, vel = x.drone[0:3], x.drone[6:9]
-    cost = cfg.w_progress * distance_to_go(pos, x.gate, params.track, cfg)
-    cost += cfg.crash_cost * x.new_crash
+    w = cfg.w_progress
+    if cfg.progress_ramp != 0.0:
+        w = w * (1.0 + cfg.progress_ramp * (2.0 * x.t / cfg.horizon - 1.0))
+    cost = w * distance_to_go(pos, x.gate, params.track, cfg)
     cost += safety_cost(pos, vel, params.track, params.limits, cfg)
     cost += cfg.w_tilt * (u[0] ** 2 + u[1] ** 2) # TODO: compare to the other cost, keep both?
-    cost += jnp.sum(jnp.asarray(cfg.w_smooth) * x.du**2) # TODO: compare to the other cost, keep both?
-    return cost
+    cost *= cfg.plan_step
+    # An input change over plan_step periods counts like plan_step equal changes of one period
+    cost += jnp.sum(jnp.asarray(cfg.w_smooth) * x.du**2) / cfg.plan_step
+    return cost + cfg.crash_cost * x.new_crash
+
+
+def terminal_cost(x: RolloutState, params: RacingParams, cfg: RacingConfig) -> jax.Array:
+    """Progress cost of terminal_steps more steps at constant velocity (a cheap value function).
+
+    With d the remaining distance at the final position and rate = grad(d) . v its rate of change,
+    the continued running cost is sum_{j=1..m} w_progress (d + rate j dt), linearized at the final
+    position. Unlike a learned value function (TD-MPC, value-guided MPPI) it needs no training.
+    """
+    pos, vel = x.drone[0:3], x.drone[6:9]
+    d, grad = jax.value_and_grad(distance_to_go)(pos, x.gate, params.track, cfg)
+    rate = jnp.nan_to_num(jnp.dot(grad, vel))  # < 0 when approaching the target
+    m = cfg.terminal_steps  # In control periods
+    dt = cfg.dt / cfg.plan_step
+    return cfg.w_progress * (m * d + rate * dt * m * (m + 1) / 2)

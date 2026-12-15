@@ -25,6 +25,10 @@ One MPPI iteration (``MPPI.step``):
     4. Update the plan with the weighted average:  U <- sum_k w_k U_k
     5. Apply U[0] and shift the plan by one step as the warm start for the next call.
 
+Optional extensions from the literature (``MPPIConfig``, all off by default): several annealed
+iterations per step, a noise ramp along the horizon, elite samples, an effective-sample-size target
+for lambda, and coarse plan knots. None of them made the racer faster.
+
 Usage:
     engine = MPPI(MPPIConfig(...), dynamics, running_cost, terminal_cost)
     state = engine.init(u_nominal, seed=0)              # u_nominal: (nu,) or (N, nu)
@@ -56,6 +60,25 @@ class MPPIConfig(NamedTuple):
     u_max: tuple[float, ...] = (1.0,)  # Upper input bounds, one entry per action dimension
     control_cost_weight: float = 0.0  # gamma: weight of the information-theoretic input cost
     keep_nominal: bool = True  # Sample 0 is the unperturbed plan (avoids losing a good plan)
+    # Extensions from the literature (all off by default):
+    # Several MPPI iterations per control step with shrinking noise (trajectory-level annealing,
+    # DIAL-MPC, Xue et al. 2025). Iteration i samples with noise_std * iter_noise_decay**i.
+    n_iters: int = 1
+    iter_noise_decay: float = 1.0
+    # Noise std along the horizon grows linearly from noise_ramp * noise_std at the first step to
+    # noise_std at the last one (action-level annealing, DIAL-MPC). The first inputs were already
+    # refined in earlier control steps, the last ones are new. 1.0 = constant.
+    noise_ramp: float = 1.0
+    # Keep the best n_elites samples of a step (shifted by one step) as samples of the next step
+    # (iCEM, Pinneri et al. 2020; an instance of the biased sampling of Trevisan & Alonso-Mora 2024)
+    n_elites: int = 0
+    # > 0: choose lambda in every step such that the effective sample size 1 / sum(w^2) is
+    # target_ess * K (bisection within temperature * [0.1, 10]) instead of using temperature as is
+    target_ess: float = 0.0
+    # Plan knots every plan_step control steps (the rollout model must step plan_step control
+    # periods at once). The warm start then shifts the plan by 1 / plan_step of a knot with linear
+    # interpolation. Longer lookahead for the same number of rollout steps (Minarik et al. 2024).
+    plan_step: int = 1
 
 
 class MPPIState(NamedTuple):
@@ -63,6 +86,7 @@ class MPPIState(NamedTuple):
 
     plan: jax.Array  # Nominal input sequence U, shape (N, action_dim)
     key: jax.Array  # JAX PRNG key
+    elites: jax.Array  # Best samples of the last step, shifted, shape (n_elites, N, action_dim)
 
 
 class MPPIInfo(NamedTuple):
@@ -117,46 +141,84 @@ class MPPI:
             u_nominal = jnp.tile(u_nominal, (self.cfg.horizon, 1))
         if u_nominal.shape != (self.cfg.horizon, self.action_dim):
             raise ValueError(f"Expected plan shape {(self.cfg.horizon, self.action_dim)}.")
-        return MPPIState(plan=u_nominal, key=jax.random.PRNGKey(seed))
+        elites = jnp.tile(u_nominal[None], (self.cfg.n_elites, 1, 1))
+        return MPPIState(plan=u_nominal, key=jax.random.PRNGKey(seed), elites=elites)
 
     # region Algorithm
 
     def _step(
         self, state: MPPIState, x0: PyTree, params: PyTree
     ) -> tuple[MPPIState, jax.Array, MPPIInfo]:
-        """One MPPI iteration. Returns the new state, the input to apply now, and diagnostics."""
-        key, noise_key = jax.random.split(state.key)
+        """One control step (n_iters MPPI iterations).
+
+        Returns the new state, the input to apply now, and diagnostics.
+        """
+        key = state.key
         plan = state.plan
+        for i in range(self.cfg.n_iters):  # Unrolled at trace time
+            key, noise_key = jax.random.split(key)
 
-        # 1. Perturb the nominal plan. The noise is recomputed after clipping, so that the input
-        #    cost below only sees the perturbation that was actually applied.
-        noise = self._sample_noise(noise_key)
-        samples = jnp.clip(plan[None] + noise, self.u_min, self.u_max)  # (K, N, action_dim)
-        noise = samples - plan[None]
+            # 1. Perturb the nominal plan. The noise is recomputed after clipping, so that the
+            #    input cost below only sees the perturbation that was actually applied.
+            noise = self._sample_noise(noise_key) * self.cfg.iter_noise_decay**i
+            if i == 0 and self.cfg.n_elites > 0:  # Last step's best samples replace the last ones
+                sampled = self.noise_std > 0.0  # Unsampled inputs (yaw) follow the plan
+                elite_noise = jnp.where(sampled, state.elites - plan[None], 0.0)
+                noise = noise.at[-self.cfg.n_elites :].set(elite_noise)
+            samples = jnp.clip(plan[None] + noise, self.u_min, self.u_max)  # (K, N, action_dim)
+            noise = samples - plan[None]
 
-        # 2. Roll out all samples in parallel
-        costs, _ = jax.vmap(self._rollout, in_axes=(0, None, None))(samples, x0, params)
-        costs = costs + self._control_cost(plan, noise)
+            # 2. Roll out all samples in parallel
+            costs, _ = jax.vmap(self._rollout, in_axes=(0, None, None))(samples, x0, params)
+            costs = costs + self._control_cost(plan, noise)
 
-        # 3. Exponential weighting. Subtracting the minimum keeps exp() from underflowing to 0
-        weights = jax.nn.softmax(-(costs - costs.min()) / self.cfg.temperature)
+            # 3. Exponential weighting. Subtracting the minimum keeps exp() from underflowing to 0
+            weights = jax.nn.softmax(-(costs - costs.min()) / self._temperature(costs))
 
-        # 4. Weighted average of the samples. Since sum(w) = 1, this equals plan + sum_k w_k eps_k
-        new_plan = jnp.einsum("k,knu->nu", weights, samples)
+            # 4. Weighted average of the samples. Since sum(w) = 1, this is plan + sum_k w_k eps_k
+            plan = jnp.einsum("k,knu->nu", weights, samples)
 
         # 5. Apply the first input and shift the plan for the warm start (repeat the last input)
-        u0 = new_plan[0]
-        shifted_plan = jnp.concatenate([new_plan[1:], new_plan[-1:]], axis=0)
+        u0 = plan[0]
+        shifted_plan = self._shift(plan)
+        best = samples[jnp.argsort(costs)[: self.cfg.n_elites]]
+        elites = jax.vmap(self._shift)(best)
 
-        _, trajectory = self._rollout(new_plan, x0, params)
+        _, trajectory = self._rollout(plan, x0, params)
         info = MPPIInfo(
-            plan=new_plan,
+            plan=plan,
             trajectory=trajectory,
             costs=costs,
             weights=weights,
             effective_samples=1.0 / jnp.sum(weights**2),
         )
-        return MPPIState(plan=shifted_plan, key=key), u0, info
+        return MPPIState(plan=shifted_plan, key=key, elites=elites), u0, info
+
+    def _shift(self, plan: jax.Array) -> jax.Array:
+        """Advance a plan by one control step (repeat the last input at the end)."""
+        nxt = jnp.concatenate([plan[1:], plan[-1:]], axis=0)
+        if self.cfg.plan_step == 1:
+            return nxt
+        return plan + (nxt - plan) / self.cfg.plan_step  # Linear interpolation between knots
+
+    def _temperature(self, costs: jax.Array) -> jax.Array:
+        """Lambda: fixed, or chosen for a target effective sample size (see MPPIConfig)."""
+        lam = jnp.asarray(self.cfg.temperature, dtype=jnp.float32)
+        if self.cfg.target_ess <= 0.0:
+            return lam
+        shifted = costs - costs.min()
+        target = self.cfg.target_ess * costs.shape[0]
+
+        def bisect(_: int, bounds: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+            lo, hi = bounds  # log(lambda); the ESS grows monotonically with lambda
+            mid = 0.5 * (lo + hi)
+            w = jax.nn.softmax(-shifted / jnp.exp(mid))
+            too_greedy = 1.0 / jnp.sum(w**2) < target
+            return jnp.where(too_greedy, mid, lo), jnp.where(too_greedy, hi, mid)
+
+        bounds = (jnp.log(0.1 * lam), jnp.log(10.0 * lam))
+        _, hi = jax.lax.fori_loop(0, 20, bisect, bounds)
+        return jnp.exp(hi)
 
     def _rollout(self, U: jax.Array, x0: PyTree, params: PyTree) -> tuple[jax.Array, PyTree]:
         """Simulate one input sequence U (N, action_dim). Returns its total cost and the states."""
@@ -187,6 +249,9 @@ class MPPI:
 
         _, rest = jax.lax.scan(ar1, white[0], white[1:])
         noise = jnp.concatenate([white[:1], rest], axis=0).transpose(1, 0, 2)  # (K, N, action_dim)
+        if self.cfg.noise_ramp != 1.0:
+            ramp = jnp.linspace(self.cfg.noise_ramp, 1.0, N)
+            noise = noise * ramp[None, :, None]
         if self.cfg.keep_nominal:
             noise = noise.at[0].set(0.0)
         return noise

@@ -38,8 +38,8 @@ MODEL = "so_rpy_rotor_drag"
 # MPPI hyperparameters. The input bounds are added from the drone model in __init__.
 MPPI_SETTINGS = dict(
     n_samples=1024,  # 2048/4096 were not better
-    horizon=40,  # 0.8 s lookahead at 50 Hz, anticipates the turn after a gate
-    temperature=2.5,  # Scaled with the horizon (costs sum over it): ~2.0 per 30 steps
+    horizon=45,  # 0.9 s lookahead at 50 Hz. H50/H60: no faster, less reliable
+    temperature=2.8,  # Scaled with the horizon (costs sum over it): ~2.0 per 30 steps
     noise_std=(0.2, 0.2, 0.0, 0.08),  # roll, pitch, yaw, thrust
     noise_corr=0.97,  # Smooth plans: main protection against actuation delay
 )
@@ -51,12 +51,22 @@ RACING_SETTINGS = dict(
     entry_dist=0.6,
     funnel_radius_entry=0.15,  # Narrow funnel: re-approach a gate instead of squeezing through
     funnel_radius_gate=0.08,
+    funnel_side_cost=5.0,  # Soft funnel wall: no reward for diving into it from the side
+    # Progress weight 0 at the start of the horizon, 2 at its end: where a rollout ends up counts
+    # more than how early it gets there (towards the gate progress of Zhao et al. 2025)
+    progress_ramp=1.0,
     drone_radius=0.09,  # The sim collides a 14 cm box, 0.07 clipped gate frames
     w_gate=1500.0,
 )
 # Overrides of the PerceptionConfig defaults. The speed limit lives here now: v_max
 # where the track is known, reveal caps (a_lat) in front of objects that were not seen yet.
-PERCEPTION_SETTINGS = dict(v_max=4.0)
+PERCEPTION_SETTINGS = dict(
+    v_max=4.0,
+    gate_across=True,  # In front of an opening: cap from the offset across it (2.3-2.7 m/s)
+    cap_obstacles=False,  # Unseen poles: keep a wider berth instead of slowing down (except
+    # poles that block a gate's approach line: those still cap the speed) ...
+    clearance_gain=1.0,  # ... by their position uncertainty (0.25 + 0.21 m)
+)
 
 # Disturbance observer
 BIAS_GAIN = 0.1  # Low-pass gain of the acceleration bias estimate
@@ -78,10 +88,19 @@ class MPPIController(Controller):
         self.hover = np.array([0.0, 0.0, 0.0, rp.hover_thrust(self.model)], dtype=np.float32)
         u_min, u_max = rp.input_bounds(self.model, self.racing_cfg)
 
+        # Rollouts step plan_step control periods at once (1 = every control step)
+        plan_step = MPPI_SETTINGS.get("plan_step", 1)
+        rollout_cfg = self.racing_cfg._replace(
+            dt=plan_step * self.racing_cfg.dt,
+            plan_step=plan_step,
+            horizon=MPPI_SETTINGS["horizon"],
+        )
+        terminal = rollout_cfg.terminal_steps > 0
         self.engine = MPPI(
             MPPIConfig(u_min=u_min, u_max=u_max, **MPPI_SETTINGS),
-            dynamics=partial(rp.dynamics, cfg=self.racing_cfg),
-            running_cost=partial(rp.running_cost, cfg=self.racing_cfg),
+            dynamics=partial(rp.dynamics, cfg=rollout_cfg),
+            running_cost=partial(rp.running_cost, cfg=rollout_cfg),
+            terminal_cost=partial(rp.terminal_cost, cfg=rollout_cfg) if terminal else None,
         )
         self._predict = jax.jit(partial(rp.model_step, dt=self.racing_cfg.dt))
         self.knowledge = TrackKnowledge(config, PerceptionConfig(**PERCEPTION_SETTINGS))
@@ -106,6 +125,7 @@ class MPPIController(Controller):
         self._thrust = float(self.model["thrust_min"])  # Thrust state of the model, rotors idle
         self._drone_prev = None
         self.info = None  # MPPIInfo of the last step, for debugging and rendering
+        self._yaw_hold = None  # Yaw command of the episode, set to the start yaw in the first step
 
     def reset(self):
         """Reset internal variables."""
@@ -117,19 +137,42 @@ class MPPIController(Controller):
         """Run one MPPI iteration and return the attitude command [roll, pitch, yaw, thrust]."""
         self._update_model_state(obs)
         drone = rp.obs_to_drone_state(obs, self._thrust)
+        drone = self._hold_yaw(drone)
 
         x0 = rp.initial_state(drone, self._u_last, int(obs["n_gates_passed"]))
+        track = rp.build_track(obs, self.pos_low, self.pos_high, self.racing_cfg)
+        blocking = np.asarray(track["pole_line_dist"]) < self.racing_cfg.funnel_clearance
         params = rp.RacingParams(
             model=self.model,
-            track=rp.build_track(obs, self.pos_low, self.pos_high, self.racing_cfg),
+            track=track,
             acc_bias=jnp.asarray(self._acc_bias),
-            limits=self.knowledge.limits(obs),
+            limits=self.knowledge.limits(obs, blocking),
         )
         self.mppi_state, u, self.info = self.engine.step(self.mppi_state, x0, params)
 
         action = np.asarray(u, dtype=np.float32)
         self._drone_prev, self._u_last = drone, action
         return action
+
+    def _hold_yaw(self, drone: jax.Array) -> jax.Array:
+        """Hold the start yaw (as far as possible) and unwrap the measured yaw around it.
+
+        Yaw is not sampled (noise 0), so the plan keeps whatever yaw it starts with. Starting from
+        the hover plan (yaw 0), a drone that is set down facing backwards (e.g. yaw 3.1 on the real
+        track) would turn by 180 deg during take-off. The env only accepts yaw commands within
+        +-pi/2, so such a drone still turns, but by at most 90 deg. Near +-pi the measured yaw can
+        jump by 2 pi; unwrapping it around the commanded yaw keeps the model from seeing a 6 rad
+        yaw error.
+        """
+        yaw = float(drone[5])
+        if self._yaw_hold is None:  # First step of the episode
+            self._yaw_hold = float(np.clip(yaw, self.engine.u_min[2], self.engine.u_max[2]))
+            plan = self.mppi_state.plan.at[:, 2].set(self._yaw_hold)
+            self.mppi_state = self.mppi_state._replace(plan=plan)
+            self._u_last = self._u_last.copy()
+            self._u_last[2] = self._yaw_hold
+        unwrapped = self._yaw_hold + (yaw - self._yaw_hold + np.pi) % (2 * np.pi) - np.pi
+        return drone.at[5].set(unwrapped)
 
     def _update_model_state(self, obs: dict[str, NDArray[np.floating]]):
         """Advance the thrust estimate and the disturbance estimate by the last control step.
