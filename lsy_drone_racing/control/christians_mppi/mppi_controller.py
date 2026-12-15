@@ -1,18 +1,27 @@
-"""MPPI racing controller: glue between the env, the racing problem and the generic MPPI engine.
+"""MPPI racing controller: glue between the environment and the parts of this package.
 
 * ``mppi_engine.py``: The MPPI algorithm itself (sampling, rollouts, weighting, warm start).
-* ``racing_problem.py``: Drone model and racing cost.
-* This file: Builds the engine once, converts every observation into the rollout start state and
-  the problem parameters, tracks the thrust state of the model, and estimates an acceleration bias
-  to compensate for model mismatch.
+* ``drone_model.py``: Drone model of the rollouts and its exact discretization.
+* ``track.py``: Track geometry, progress measure and collision checks.
+* ``racing_problem.py``: Rollout bookkeeping and the racing cost.
+* ``state_estimator.py``: Thrust state, disturbance observer and command-delay compensation.
+* ``reveal_boost.py``: Extra MPPI effort right after a gate or obstacle pose is revealed.
+* This file: All settings, and the control step that connects the parts.
+
+One control step:
+    1. Estimate the drone state and predict it to the time the new command takes effect.
+    2. Build the track from the observation, including which gates are still unconfirmed.
+    3. Decide how hard to re-plan (one MPPI pass, or several right after a reveal).
+    4. Run MPPI from the predicted state and send the first input of the plan.
 
 Usage:
     Set ``control_mode = "attitude"`` in the ``[env]`` section of your level config, then
-    ``python scripts/sim.py --config level2.toml --controller christians_mppi/mppi_controller.py``
+    ``python scripts/sim.py --config level3.toml --controller christians_mppi/mppi_controller.py``
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -23,63 +32,112 @@ from crazyflow.sim.visualize import draw_line
 
 from lsy_drone_racing.control import Controller
 from lsy_drone_racing.control.christians_mppi import racing_problem as rp
+from lsy_drone_racing.control.christians_mppi.drone_model import DroneModel
 from lsy_drone_racing.control.christians_mppi.mppi_engine import MPPI, MPPIConfig
+from lsy_drone_racing.control.christians_mppi.reveal_boost import RevealBoost
+from lsy_drone_racing.control.christians_mppi.state_estimator import StateEstimator
+from lsy_drone_racing.control.christians_mppi.track import build_track, crosses_gate
 
 if TYPE_CHECKING:
     from crazyflow import Sim
     from numpy.typing import NDArray
 
-# Drone model of the rollouts: "so_rpy", "so_rpy_rotor" (thrust lag) or "so_rpy_rotor_drag" (thrust
-# lag and drag). The parameters are those of the drone in the config (sim.drone).
-MODEL = "so_rpy_rotor_drag"
 
-# MPPI hyperparameters. The input bounds are added from the drone model in __init__.
-MPPI_SETTINGS = dict(
-    n_samples=1024,
-    horizon=40,  # 0.8 s lookahead at 50 Hz, anticipates the turn after a gate
-    temperature=2.5,  # Scaled with the horizon. Higher = smoother and safer, but slower
-    noise_std=(0.2, 0.2, 0.0, 0.08),  # roll, pitch, yaw, thrust
-    noise_corr=0.97,  # Smooth plans: main protection against actuation delay
-)
-# Overrides of the RacingConfig defaults (cost weights, ...), tuned for lap time on level 3
-RACING_SETTINGS = dict(
-    v_max=4.0,  # Main speed/safety dial: 3.5, 3.0 or 2.5 trade lap time for success rate
-    max_tilt=1.0,
-    w_progress=1.15,  # Aggressiveness. Above this, laps only get riskier, not faster
-    w_tilt=0.1,
-    entry_dist=0.6,
-    funnel_radius_entry=0.15,  # Narrow funnel: re-approach a gate instead of squeezing through
-    funnel_radius_gate=0.08,
-    drone_radius=0.09,  # The sim collides a 14 cm box, 0.07 clipped gate frames
-    w_gate=1500.0,
-)
+@dataclass(frozen=True)
+class Settings:
+    """All settings of the controller. The cost weights are in ``racing``."""
 
-# Disturbance observer
-BIAS_GAIN = 0.1  # Low-pass gain of the acceleration bias estimate
-BIAS_LIMIT = 3.0  # [m/s^2]
+    # Drone model of the rollouts: "so_rpy", "so_rpy_rotor" (thrust lag) or "so_rpy_rotor_drag"
+    # (thrust lag and drag). The parameters are those of the drone in the config (sim.drone).
+    model: str = "so_rpy_rotor_drag"
+
+    # MPPI
+    n_samples: int = 1024
+    horizon: float = 0.8  # Lookahead [s], anticipates the turn after a gate
+    steps_per_input: int = 2  # Prediction step in control steps: 2 -> 40 ms rollout steps at 50 Hz
+    temperature: float = 2.5  # Higher = smoother and safer, but slower
+    noise_std: tuple[float, ...] = (0.2, 0.2, 0.0, 0.08)  # roll, pitch, yaw, thrust
+    noise_time: float = 0.66  # Correlation time of the input noise [s]. Smooth plans
+
+    # Extra effort for a few control steps after a gate or obstacle pose is revealed
+    boost_steps: int = 3
+    boost_passes: int = 2  # MPPI passes per control step during the boost (1 = off)
+    wide_fraction: float = 0.2  # Share of wide-noise samples during the boost (0 = off)
+    wide_scale: float = 3.0
+
+    # Time between a measurement and its command taking effect [s]. 0 in simulation. On the real
+    # drone: compute time of one control step plus the radio link
+    command_delay: float = 0.0
+
+    # Disturbance observer
+    bias_gain: float = 0.1  # Low-pass gain of the acceleration bias estimate
+    bias_limit: float = 3.0  # [m/s^2]
+
+    # Racing cost. Its dt and substeps follow from steps_per_input and are set by the controller
+    racing: rp.RacingConfig = rp.RacingConfig()
+
+    def updated(self, **changes: object) -> Settings:
+        """Copy with changed values. Names of ``RacingConfig`` fields change the racing cost."""
+        racing = {k: v for k, v in changes.items() if k in rp.RacingConfig._fields}
+        other = {k: v for k, v in changes.items() if k not in racing}
+        return replace(self, racing=self.racing._replace(**racing), **other)
 
 
 class MPPIController(Controller):
     """MPPI controller that commands collective thrust and attitude."""
 
-    def __init__(self, obs: dict[str, NDArray[np.floating]], info: dict, config: dict):
-        """Set up the racing problem and the MPPI engine, and compile the MPPI step."""
-        super().__init__(obs, info, config)
-        print(f"Hello from {__file__}")
-        if config.env.control_mode != "attitude":
-            raise ValueError('MPPIRacer needs `control_mode = "attitude"` in [env].')
+    def __init__(
+        self,
+        obs: dict[str, NDArray[np.floating]],
+        info: dict,
+        config: dict,
+        settings: Settings | dict | None = None,
+    ):
+        """Set up the parts of the controller and compile the MPPI step.
 
-        self.racing_cfg = rp.RacingConfig(dt=1.0 / config.env.freq, **RACING_SETTINGS)
-        self.model = rp.load_model_params(config.sim.drone, MODEL)
-        self.hover = np.array([0.0, 0.0, 0.0, rp.hover_thrust(self.model)], dtype=np.float32)
-        u_min, u_max = rp.input_bounds(self.model, self.racing_cfg)
+        Args:
+            obs: The initial observation of the environment.
+            info: The initial environment information.
+            config: The race configuration.
+            settings: Controller settings, or a dict of changes to the defaults.
+        """
+        super().__init__(obs, info, config)
+        if config.env.control_mode != "attitude":
+            raise ValueError('MPPIController needs `control_mode = "attitude"` in [env].')
+        if isinstance(settings, dict):
+            settings = Settings().updated(**settings)
+        self.settings = s = settings or Settings()
+
+        dt_control = 1.0 / config.env.freq
+        dt_predict = s.steps_per_input * dt_control
+        self.racing_cfg = s.racing._replace(dt=dt_predict, substeps=s.steps_per_input)
+        self.drone_model = DroneModel(config.sim.drone, s.model)
+        self.model = self.drone_model.discretize(dt_predict)
+        self.hover = np.array([0.0, 0.0, 0.0, self.drone_model.hover_thrust], dtype=np.float32)
+        u_min, u_max = self.drone_model.input_bounds(self.racing_cfg.max_tilt)
 
         self.engine = MPPI(
-            MPPIConfig(u_min=u_min, u_max=u_max, **MPPI_SETTINGS),
+            MPPIConfig(
+                n_samples=s.n_samples,
+                horizon=round(s.horizon / dt_predict),
+                temperature=s.temperature,
+                noise_std=s.noise_std,
+                noise_corr=float(np.exp(-dt_predict / s.noise_time)),
+                u_min=u_min,
+                u_max=u_max,
+                shift=1.0 / s.steps_per_input,
+                wide_fraction=s.wide_fraction,
+                wide_scale=s.wide_scale,
+            ),
             dynamics=partial(rp.dynamics, cfg=self.racing_cfg),
             running_cost=partial(rp.running_cost, cfg=self.racing_cfg),
         )
-        self._predict = jax.jit(partial(rp.model_step, dt=self.racing_cfg.dt))
+        self.estimator = StateEstimator(
+            self.drone_model, dt_control, s.command_delay, s.bias_gain, s.bias_limit
+        )
+        self.boost = RevealBoost(s.boost_steps, s.boost_passes, explore=s.wide_fraction > 0.0)
+        self._crosses_gate = jax.jit(crosses_gate)
+        self._initial_state = jax.jit(rp.initial_state)
 
         limits = config.env.track.safety_limits
         self.pos_low = np.asarray(limits.pos_limit_low, dtype=np.float32)
@@ -88,18 +146,17 @@ class MPPIController(Controller):
         self._seed = int(seed)
         self.episode_reset()
 
-        # Compile now instead of in the first control step of the race, then start fresh
-        self.compute_control(obs, info)
-        self._predict(self._drone_prev, self.hover, self.model, self._acc_bias)
+        # Compile now instead of in the first control steps of the race, then start fresh
+        for _ in range(2):
+            self.compute_control(obs, info)
         self.episode_reset()
 
     def episode_reset(self):
-        """Reset the nominal plan, random key, thrust state and disturbance estimate."""
+        """Reset the plan, the random key and everything learned about the previous flight."""
         self.mppi_state = self.engine.init(self.hover, seed=self._seed)
+        self.estimator.reset()
+        self.boost.reset()
         self._u_last = self.hover.copy()
-        self._acc_bias = np.zeros(3, dtype=np.float32)
-        self._thrust = float(self.model["thrust_min"])  # Thrust state of the model, rotors idle
-        self._drone_prev = None
         self.info = None  # MPPIInfo of the last step, for debugging and rendering
 
     def reset(self):
@@ -109,41 +166,33 @@ class MPPIController(Controller):
     def compute_control(
         self, obs: dict[str, NDArray[np.floating]], info: dict | None = None
     ) -> NDArray[np.floating]:
-        """Run one MPPI iteration and return the attitude command [roll, pitch, yaw, thrust]."""
-        self._update_model_state(obs)
-        drone = rp.obs_to_drone_state(obs, self._thrust)
+        """Run one control step and return the attitude command [roll, pitch, yaw, thrust]."""
+        # 1. Where the drone is now, and where it will be when the new command takes effect
+        drone_now = self.estimator.update(obs)
+        drone = self.estimator.ahead(drone_now)
 
-        x0 = rp.initial_state(drone, self._u_last, int(obs["n_gates_passed"]))
+        # 2. The track as currently known
+        cfg = self.racing_cfg
+        track = build_track(obs, self.pos_low, self.pos_high, cfg.entry_dist, cfg.pass_depth)
+        gates_passed = int(obs["n_gates_passed"])
+        if self.estimator.delay > 0.0:  # The drone may pass the target gate within the delay
+            gates_passed += int(self._crosses_gate(drone_now[:3], drone[:3], gates_passed, track))
+
+        # 3. How hard to re-plan
+        n_passes, explore = self.boost.update(obs)
+
+        # 4. Optimize the plan and apply its first input
+        x0 = self._initial_state(drone, jnp.asarray(self._u_last), jnp.int32(gates_passed), track)
         params = rp.RacingParams(
-            model=self.model,
-            track=rp.build_track(obs, self.pos_low, self.pos_high, self.racing_cfg),
-            acc_bias=jnp.asarray(self._acc_bias),
+            model=self.model, track=track, acc_bias=jnp.asarray(self.estimator.acc_bias)
         )
-        self.mppi_state, u, self.info = self.engine.step(self.mppi_state, x0, params)
-
+        self.mppi_state, u, self.info = self.engine.step(
+            self.mppi_state, x0, params, n_passes, explore
+        )
         action = np.asarray(u, dtype=np.float32)
-        self._drone_prev, self._u_last = drone, action
+        self.estimator.sent(action)
+        self._u_last = action
         return action
-
-    def _update_model_state(self, obs: dict[str, NDArray[np.floating]]):
-        """Advance the thrust estimate and the disturbance estimate by the last control step.
-
-        The thrust state is not measured, so it follows the model. For the disturbance, compare the
-        predicted and measured velocity and low-pass filter the difference.
-        """
-        if self._drone_prev is None:
-            return
-        predicted = np.asarray(
-            self._predict(
-                self._drone_prev, jnp.asarray(self._u_last), self.model, jnp.asarray(self._acc_bias)
-            )
-        )
-        self._thrust = float(predicted[12])
-        if obs["pos"][2] < 0.05:  # On the ground, contacts dominate
-            return
-        acc_error = (obs["vel"] - predicted[6:9]) / self.racing_cfg.dt
-        bias = self._acc_bias + BIAS_GAIN * acc_error
-        self._acc_bias = np.clip(bias, -BIAS_LIMIT, BIAS_LIMIT).astype(np.float32)
 
     def step_callback(
         self,
