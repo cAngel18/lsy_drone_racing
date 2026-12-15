@@ -22,8 +22,6 @@ was in sensor range) and turns it into the ``SafetyLimits`` that the racing cost
 rollouts: a speed cap around every uncertain object, a braking envelope in front of it (see
 ``racing_problem.speed_limit``) and a pole clearance that may grow with the pose uncertainty and
 with the rollout speed (the drone's own tracking error, which remains once the map is exact).
-
-Findings and tuning results: see README.md in this folder.
 """
 
 from __future__ import annotations

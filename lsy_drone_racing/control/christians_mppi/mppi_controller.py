@@ -4,7 +4,8 @@
 * ``racing_problem.py``: Drone model and racing cost.
 * ``perception.py``: Speed limit and pole clearance from what the drone knows about the track.
 * This file: Builds the engine once, converts every observation into the rollout start state and
-  the problem parameters, and estimates an acceleration bias to compensate for model mismatch.
+  the problem parameters, tracks the thrust state of the model, and estimates an acceleration bias
+  to compensate for model mismatch.
 
 Usage:
     Set ``control_mode = "attitude"`` in the ``[env]`` section of your level config, then
@@ -30,16 +31,32 @@ if TYPE_CHECKING:
     from crazyflow import Sim
     from numpy.typing import NDArray
 
+# Drone model of the rollouts: "so_rpy", "so_rpy_rotor" (thrust lag) or "so_rpy_rotor_drag" (thrust
+# lag and drag). The parameters are those of the drone in the config (sim.drone).
+MODEL = "so_rpy_rotor_drag"
+
 # MPPI hyperparameters. The input bounds are added from the drone model in __init__.
 MPPI_SETTINGS = dict(
-    n_samples=1024,  # 2048/4096 were not better (README), 1024 keeps a step at ~17 ms
-    horizon=45,  # 0.9 s lookahead at 50 Hz: H30 is ~1.4 s slower per lap, H60 less reliable
-    temperature=3.0,  # Scaled with the horizon (costs sum over it): 2.0 per 30 steps
+    n_samples=1024,  # 2048/4096 were not better
+    horizon=40,  # 0.8 s lookahead at 50 Hz, anticipates the turn after a gate
+    temperature=2.5,  # Scaled with the horizon (costs sum over it): ~2.0 per 30 steps
     noise_std=(0.2, 0.2, 0.0, 0.08),  # roll, pitch, yaw, thrust
-    noise_corr=0.8,
+    noise_corr=0.97,  # Smooth plans: main protection against actuation delay
 )
-RACING_SETTINGS = dict()  # Overrides of the RacingConfig defaults (cost weights, ...)
-PERCEPTION_SETTINGS = dict(v_max=4.0)  # Overrides of the PerceptionConfig defaults, see README
+# Overrides of the RacingConfig defaults (cost weights, ...), tuned for lap time on level 3
+RACING_SETTINGS = dict(
+    max_tilt=1.0,
+    w_progress=1.15,  # Aggressiveness. Above this, laps only get riskier, not faster
+    w_tilt=0.1,
+    entry_dist=0.6,
+    funnel_radius_entry=0.15,  # Narrow funnel: re-approach a gate instead of squeezing through
+    funnel_radius_gate=0.08,
+    drone_radius=0.09,  # The sim collides a 14 cm box, 0.07 clipped gate frames
+    w_gate=1500.0,
+)
+# Overrides of the PerceptionConfig defaults. The speed limit lives here now: v_max
+# where the track is known, reveal caps (a_lat) in front of objects that were not seen yet.
+PERCEPTION_SETTINGS = dict(v_max=4.0)
 
 # Disturbance observer
 BIAS_GAIN = 0.1  # Low-pass gain of the acceleration bias estimate
@@ -57,7 +74,7 @@ class MPPIController(Controller):
             raise ValueError('MPPIRacer needs `control_mode = "attitude"` in [env].')
 
         self.racing_cfg = rp.RacingConfig(dt=1.0 / config.env.freq, **RACING_SETTINGS)
-        self.model = rp.load_model_params(config.sim.drone)
+        self.model = rp.load_model_params(config.sim.drone, MODEL)
         self.hover = np.array([0.0, 0.0, 0.0, rp.hover_thrust(self.model)], dtype=np.float32)
         u_min, u_max = rp.input_bounds(self.model, self.racing_cfg)
 
@@ -66,7 +83,7 @@ class MPPIController(Controller):
             dynamics=partial(rp.dynamics, cfg=self.racing_cfg),
             running_cost=partial(rp.running_cost, cfg=self.racing_cfg),
         )
-        self._predict = jax.jit(partial(rp.so_rpy_step, dt=self.racing_cfg.dt))
+        self._predict = jax.jit(partial(rp.model_step, dt=self.racing_cfg.dt))
         self.knowledge = TrackKnowledge(config, PerceptionConfig(**PERCEPTION_SETTINGS))
 
         limits = config.env.track.safety_limits
@@ -82,10 +99,11 @@ class MPPIController(Controller):
         self.episode_reset()
 
     def episode_reset(self):
-        """Reset the nominal plan, random key and disturbance estimate."""
+        """Reset the nominal plan, random key, thrust state and disturbance estimate."""
         self.mppi_state = self.engine.init(self.hover, seed=self._seed)
         self._u_last = self.hover.copy()
         self._acc_bias = np.zeros(3, dtype=np.float32)
+        self._thrust = float(self.model["thrust_min"])  # Thrust state of the model, rotors idle
         self._drone_prev = None
         self.info = None  # MPPIInfo of the last step, for debugging and rendering
 
@@ -97,8 +115,8 @@ class MPPIController(Controller):
         self, obs: dict[str, NDArray[np.floating]], info: dict | None = None
     ) -> NDArray[np.floating]:
         """Run one MPPI iteration and return the attitude command [roll, pitch, yaw, thrust]."""
-        drone = rp.obs_to_drone_state(obs)
-        self._update_disturbance(obs)
+        self._update_model_state(obs)
+        drone = rp.obs_to_drone_state(obs, self._thrust)
 
         x0 = rp.initial_state(drone, self._u_last, int(obs["n_gates_passed"]))
         params = rp.RacingParams(
@@ -113,14 +131,23 @@ class MPPIController(Controller):
         self._drone_prev, self._u_last = drone, action
         return action
 
-    def _update_disturbance(self, obs: dict[str, NDArray[np.floating]]):
-        """Compare the predicted and measured velocity and low-pass filter the difference."""
-        if self._drone_prev is None or obs["pos"][2] < 0.05:  # On the ground, contacts dominate
+    def _update_model_state(self, obs: dict[str, NDArray[np.floating]]):
+        """Advance the thrust estimate and the disturbance estimate by the last control step.
+
+        The thrust state is not measured, so it follows the model. For the disturbance, compare the
+        predicted and measured velocity and low-pass filter the difference.
+        """
+        if self._drone_prev is None:
             return
-        predicted = self._predict(
-            self._drone_prev, jnp.asarray(self._u_last), self.model, jnp.asarray(self._acc_bias)
+        predicted = np.asarray(
+            self._predict(
+                self._drone_prev, jnp.asarray(self._u_last), self.model, jnp.asarray(self._acc_bias)
+            )
         )
-        acc_error = (obs["vel"] - np.asarray(predicted[6:9])) / self.racing_cfg.dt
+        self._thrust = float(predicted[12])
+        if obs["pos"][2] < 0.05:  # On the ground, contacts dominate
+            return
+        acc_error = (obs["vel"] - predicted[6:9]) / self.racing_cfg.dt
         bias = self._acc_bias + BIAS_GAIN * acc_error
         self._acc_bias = np.clip(bias, -BIAS_LIMIT, BIAS_LIMIT).astype(np.float32)
 
