@@ -185,30 +185,28 @@ def test_engine_more_passes_get_closer_to_the_optimum():
 
 
 @pytest.mark.unit
-def test_estimator_predicts_over_the_command_delay():
-    model, dt = DroneModel(DRONE), 0.02
+def test_estimator_tracks_thrust_and_disturbance():
+    model = DroneModel(DRONE)
+    estimator = StateEstimator(model, dt=0.02)
     obs = make_obs()
-    obs.update(pos=np.array([0.0, 0.0, 1.0]), vel=np.array([3.0, 0.0, 0.0]))
-    command = np.array([0.1, 0.2, 0.0, model.hover_thrust], dtype=np.float32)
+    obs.update(pos=np.array([0.0, 0.0, 1.0]))  # The measured drone hovers in place throughout
 
-    no_delay = StateEstimator(model, dt, delay=0.0)
-    state = no_delay.update(obs)
-    no_delay.sent(command)
-    np.testing.assert_array_equal(np.asarray(no_delay.ahead(state)), np.asarray(state))
-
-    for delay, steps in ((0.02, [0.02]), (0.03, [0.01, 0.02]), (0.04, [0.02, 0.02])):
-        estimator = StateEstimator(model, dt, delay=delay)
+    def hold(thrust: float) -> jax.Array:
+        command = np.array([0.0, 0.0, 0.0, thrust], dtype=np.float32)
         state = estimator.update(obs)
-        np.testing.assert_array_equal(np.asarray(estimator.ahead(state)), np.asarray(state))
-        estimator.sent(command)  # From now on, this command is on its way
-        expected = state
-        for step in steps:
-            expected = model_step(
-                expected, jnp.asarray(command), model.discretize(step), jnp.zeros(3)
-            )
-        np.testing.assert_allclose(
-            np.asarray(estimator.ahead(state)), np.asarray(expected), atol=1e-5
-        )
+        for _ in range(100):
+            estimator.sent(command)
+            state = estimator.update(obs)
+        return state
+
+    # The thrust state follows the command. Model and measurement agree, so the bias vanishes
+    state = hold(model.hover_thrust)
+    np.testing.assert_allclose(float(state[12]), model.hover_thrust, rtol=1e-3)
+    np.testing.assert_allclose(estimator.acc_bias, 0.0, atol=0.02)
+    # 10 % more thrust than a hovering drone can have: the bias takes up the difference
+    hold(1.1 * model.hover_thrust)
+    np.testing.assert_allclose(estimator.acc_bias[:2], 0.0, atol=0.02)
+    assert -1.5 < estimator.acc_bias[2] < -0.5
 
 
 @pytest.mark.unit

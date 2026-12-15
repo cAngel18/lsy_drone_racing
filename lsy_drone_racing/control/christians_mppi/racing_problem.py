@@ -184,9 +184,9 @@ def dynamics(
     # The environment counts a gate when the drone crosses its plane through the opening. In the
     # rollouts the gate only counts once the drone is also pass_depth behind the plane. On level 3
     # most gates are followed by a turn back. Without the margin, the plan then crosses the plane
-    # by a millimetre and backs out, and a drone that is slightly off never passes (with delay
-    # compensation it stalled in front of the plane). A few centimetres are enough. A larger
-    # margin sends the drone deeper into the gate and costs finished laps (10 cm: about 6 points)
+    # by a millimetre and backs out, and a drone that is slightly off never passes. A few
+    # centimetres are enough. A larger margin sends the drone deeper into the gate and costs
+    # finished laps (10 cm: about 6 points)
     target = target_gate(x.gate, track)
     depth, _ = gate_frame(end, target)
     entered = (x.entered | gate_crossed(start, end, target)) & (depth >= 0.0)

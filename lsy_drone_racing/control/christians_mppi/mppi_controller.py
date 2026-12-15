@@ -4,15 +4,15 @@
 * ``drone_model.py``: Drone model of the rollouts and its exact discretization.
 * ``track.py``: Track geometry, progress measure and collision checks.
 * ``racing_problem.py``: Rollout bookkeeping and the racing cost.
-* ``state_estimator.py``: Thrust state, disturbance observer and command-delay compensation.
+* ``state_estimator.py``: Thrust state and disturbance observer.
 * ``reveal_boost.py``: Extra MPPI effort right after a gate or obstacle pose is revealed.
 * This file: All settings, and the control step that connects the parts.
 
 One control step:
-    1. Estimate the drone state and predict it to the time the new command takes effect.
+    1. Estimate the drone state, including the thrust state that is not measured.
     2. Build the track from the observation, including which gates are still unconfirmed.
     3. Decide how hard to re-plan (one MPPI pass, or several right after a reveal).
-    4. Run MPPI from the predicted state and send the first input of the plan.
+    4. Run MPPI from the estimated state and send the first input of the plan.
 
 Usage:
     Set ``control_mode = "attitude"`` in the ``[env]`` section of your level config, then
@@ -36,7 +36,7 @@ from lsy_drone_racing.control.christians_mppi.drone_model import DroneModel
 from lsy_drone_racing.control.christians_mppi.mppi_engine import MPPI, MPPIConfig
 from lsy_drone_racing.control.christians_mppi.reveal_boost import RevealBoost
 from lsy_drone_racing.control.christians_mppi.state_estimator import StateEstimator
-from lsy_drone_racing.control.christians_mppi.track import build_track, crosses_gate
+from lsy_drone_racing.control.christians_mppi.track import build_track
 
 if TYPE_CHECKING:
     from crazyflow import Sim
@@ -64,10 +64,6 @@ class Settings:
     boost_passes: int = 2  # MPPI passes per control step during the boost (1 = off)
     wide_fraction: float = 0.2  # Share of wide-noise samples during the boost (0 = off)
     wide_scale: float = 3.0
-
-    # Time between a measurement and its command taking effect [s]. 0 in simulation. On the real
-    # drone: compute time of one control step plus the radio link
-    command_delay: float = 0.0
 
     # Disturbance observer
     bias_gain: float = 0.1  # Low-pass gain of the acceleration bias estimate
@@ -132,11 +128,8 @@ class MPPIController(Controller):
             dynamics=partial(rp.dynamics, cfg=self.racing_cfg),
             running_cost=partial(rp.running_cost, cfg=self.racing_cfg),
         )
-        self.estimator = StateEstimator(
-            self.drone_model, dt_control, s.command_delay, s.bias_gain, s.bias_limit
-        )
+        self.estimator = StateEstimator(self.drone_model, dt_control, s.bias_gain, s.bias_limit)
         self.boost = RevealBoost(s.boost_steps, s.boost_passes, explore=s.wide_fraction > 0.0)
-        self._crosses_gate = jax.jit(crosses_gate)
         self._initial_state = jax.jit(rp.initial_state)
 
         limits = config.env.track.safety_limits
@@ -167,22 +160,19 @@ class MPPIController(Controller):
         self, obs: dict[str, NDArray[np.floating]], info: dict | None = None
     ) -> NDArray[np.floating]:
         """Run one control step and return the attitude command [roll, pitch, yaw, thrust]."""
-        # 1. Where the drone is now, and where it will be when the new command takes effect
-        drone_now = self.estimator.update(obs)
-        drone = self.estimator.ahead(drone_now)
+        # 1. The drone state, including the thrust state that is not measured
+        drone = self.estimator.update(obs)
 
         # 2. The track as currently known
         cfg = self.racing_cfg
         track = build_track(obs, self.pos_low, self.pos_high, cfg.entry_dist, cfg.pass_depth)
-        gates_passed = int(obs["n_gates_passed"])
-        if self.estimator.delay > 0.0:  # The drone may pass the target gate within the delay
-            gates_passed += int(self._crosses_gate(drone_now[:3], drone[:3], gates_passed, track))
+        gates_passed = jnp.int32(int(obs["n_gates_passed"]))
 
         # 3. How hard to re-plan
         n_passes, explore = self.boost.update(obs)
 
         # 4. Optimize the plan and apply its first input
-        x0 = self._initial_state(drone, jnp.asarray(self._u_last), jnp.int32(gates_passed), track)
+        x0 = self._initial_state(drone, jnp.asarray(self._u_last), gates_passed, track)
         params = rp.RacingParams(
             model=self.model, track=track, acc_bias=jnp.asarray(self.estimator.acc_bias)
         )

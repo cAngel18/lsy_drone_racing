@@ -195,11 +195,6 @@ def gate_crossed(start: Location, end: Location, target: Target) -> jax.Array:
     return crossed & jnp.all(jnp.abs(yz) < GATE_INNER) & ~target.finished
 
 
-def crosses_gate(pos_start: jax.Array, pos_end: jax.Array, k: jax.Array, track: Track) -> jax.Array:
-    """``gate_crossed`` for two positions and the number of gates passed so far."""
-    return gate_crossed(locate(pos_start, track), locate(pos_end, track), target_gate(k, track))
-
-
 def frame_distance(in_gates: jax.Array) -> jax.Array:
     """Distance to the frame of every gate [m].
 

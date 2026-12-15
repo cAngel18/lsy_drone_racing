@@ -49,7 +49,7 @@ class ModelStep(NamedTuple):
     """The drone model, prepared for one step length.
 
     A pytree of arrays: it is a traced argument of the jitted code, so the same compiled function
-    serves every step length (prediction step, control step, command delay).
+    serves every step length (prediction step, control step).
     """
 
     dt: jax.Array  # Step length [s]
