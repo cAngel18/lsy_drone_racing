@@ -1,0 +1,132 @@
+[controller]
+file = "simple_mppi/mppi_racer.py"
+
+[deploy]
+check_drone_start_pos = false
+check_race_track = false
+real_track_objects = true
+[[deploy.drones]]
+id = 1
+channel = 80
+drone = "cf21B_500"
+
+[env]
+control_mode = "attitude"
+freq = 50
+id = "DroneRacing-v0"
+seed = -1
+sensor_range = 0.7
+
+[sim]
+attitude_freq = 500
+camera = -1
+drone = "cf21B_500"
+dynamics = "first_principles"
+freq = 500
+render = true
+[[sim.cam_config]]
+distance = 5.0
+azimuth = 180.0
+elevation = -25.0
+lookat = [ 0.0, 0.0, 0.0,]
+
+[env.track]
+gate_order = [ 1, 2, 3, 4, 2,]
+randomize = false
+[[env.track.drones]]
+pos = [ -1.8590911626815796, -0.8950889706611633, 1.3040027618408203,]
+rpy = [ -1.7201338387906655, -0.5596419962423229, -2.4045858710154993,]
+vel = [ 0, 0, 0,]
+ang_vel = [ 0, 0, 0,]
+
+[[env.track.gates]]
+pos = [ 1.1766231060028076, 0.7515480518341064, 0.6711437106132507,]
+rpy = [ 0.0019894508650374187, -0.02152141014836295, 0.02849425755727865,]
+
+[[env.track.gates]]
+pos = [ 0.39084476232528687, -0.9241137504577637, 1.2144265174865723,]
+rpy = [ 0.01531166036356657, 0.015755451310169866, -2.8174316759645586,]
+
+[[env.track.gates]]
+pos = [ 0.231689915060997, 0.01591465063393116, 0.6660162210464478,]
+rpy = [ 0.02755921190081695, -0.06289865799105909, -0.08391848085292324,]
+
+[[env.track.gates]]
+pos = [ -0.5408589839935303, 0.8466311097145081, 1.2137210369110107,]
+rpy = [ 0.004311396055741046, -0.02953471856711465, -2.86143839384794,]
+
+[[env.track.obstacles]]
+pos = [ 0.5631794929504395, 0.7782337069511414, 1.5879218578338623,]
+
+[[env.track.obstacles]]
+pos = [ 1.0270031690597534, -0.5161292552947998, 1.5789034366607666,]
+
+[[env.track.obstacles]]
+pos = [ -0.5951921343803406, -0.8610774278640747, 1.5443837642669678,]
+
+[[env.track.obstacles]]
+pos = [ -0.1646275371313095, -0.6249340176582336, 1.5467051267623901,]
+
+[env.disturbances.action]
+fn = "normal"
+scale = 0.001
+
+[env.disturbances.dynamics]
+fn = "uniform"
+
+[env.randomizations.drone_inertia]
+fn = "uniform"
+
+[env.randomizations.drone_mass]
+fn = "uniform"
+
+[env.randomizations.drone_pos]
+fn = "uniform"
+
+[env.randomizations.drone_rpy]
+fn = "uniform"
+
+[env.randomizations.gate_pos]
+fn = "uniform"
+
+[env.randomizations.gate_rpy]
+fn = "uniform"
+
+[env.randomizations.obstacle_pos]
+fn = "uniform"
+
+[env.track.safety_limits]
+pos_limit_high = [ 2.5, 1.5, 2.0,]
+pos_limit_low = [ -2.5, -1.5, -0.001,]
+
+[env.disturbances.dynamics.kwargs]
+maxval = [ 0.1, 0.1, 0.1,]
+minval = [ -0.1, -0.1, -0.1,]
+
+[env.randomizations.drone_inertia.kwargs]
+maxval = [ 1e-6, 1e-6, 1e-6,]
+minval = [ -1e-6, -1e-6, -1e-6,]
+
+[env.randomizations.drone_mass.kwargs]
+maxval = 0.005
+minval = -0.005
+
+[env.randomizations.drone_pos.kwargs]
+maxval = [ 0.1, 0.1, 0.02,]
+minval = [ -0.1, -0.1, 0.0,]
+
+[env.randomizations.drone_rpy.kwargs]
+maxval = [ 0.1, 0.1, 0.1,]
+minval = [ -0.1, -0.1, -0.1,]
+
+[env.randomizations.gate_pos.kwargs]
+maxval = [ 0.15, 0.15, 0.1,]
+minval = [ -0.15, -0.15, -0.1,]
+
+[env.randomizations.gate_rpy.kwargs]
+maxval = [ 0.05, 0.1, 0.2,]
+minval = [ -0.05, -0.1, -0.2,]
+
+[env.randomizations.obstacle_pos.kwargs]
+maxval = [ 0.15, 0.15, 0.05,]
+minval = [ -0.15, -0.15, -0.05,]
