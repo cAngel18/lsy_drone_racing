@@ -67,13 +67,13 @@ class RacingConfig(NamedTuple):
     pass_depth: float = 0.03  # In the rollouts, a gate counts this far behind its plane [m]
     funnel_radius_entry: float = 0.15  # Narrow funnel: re-approach a gate, do not squeeze through
     funnel_radius_gate: float = 0.08
-    w_progress: float = 1.45  # Aggressiveness: 1.15 finishes more laps, 1.8 flies faster laps
+    w_progress: float = 2.2  # Aggressiveness: 2.0 finishes more laps, 2.6 flies faster laps
     # Collisions
     drone_radius: float = 0.09  # The sim collides a 14 cm box, plus margin [m]
     crash_cost: float = 1000.0  # Paid once per rollout at the first collision
     # Soft safety margins
-    obstacle_safe_dist: float = 0.25  # Clearance to the poles [m]
-    w_obstacle: float = 100.0
+    obstacle_safe_dist: float = 0.32  # Clearance to the poles [m], covers their position tolerance
+    w_obstacle: float = 150.0  # Move along with w_progress, about 70 x w_progress
     gate_safe_dist: float = 0.15  # Clearance to the gate frames [m]
     w_gate: float = 1500.0
     z_min: float = 0.15  # Minimum altitude [m]
