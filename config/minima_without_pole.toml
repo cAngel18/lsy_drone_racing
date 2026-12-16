@@ -1,5 +1,5 @@
 [controller]
-file = "christians_mppi/mppi_controller.py"
+file = "simple_mppi/mppi_racer.py"
 
 [deploy]
 check_drone_start_pos = false
